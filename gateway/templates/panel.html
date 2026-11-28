@@ -122,6 +122,43 @@
       <p class="hint" id="business-during-trial" hidden></p>
     </section>
 
+    <section class="card backup-card">
+      <h2>备份上传（收齐校验后才转发）</h2>
+      <p class="hint">
+        网关按 <code>Content-Length</code> 先预留共享暂存额度，收齐整个文件并核对
+        SHA-256 后，才向备份站 <code id="backup-target-hint">—</code> 发一次请求；
+        截断或摘要不符的包直接拒收，不会到达备份站。转发期间额度继续占用，回包结束或失败后归还。
+      </p>
+      <div class="quota-row">
+        <div class="quota-meter"><div class="quota-fill" id="quota-fill"></div></div>
+        <div class="quota-text" id="quota-text">额度加载中…</div>
+      </div>
+      <form id="backup-form" class="stack">
+        <label class="field">
+          <span>选择备份文件（原样字节提交，浏览器自动带 Content-Length）</span>
+          <input type="file" id="backup-file" name="file" required>
+        </label>
+        <label class="field">
+          <span>预期 SHA-256（64 位十六进制）</span>
+          <div class="sha-row">
+            <input type="text" id="backup-sha" name="sha256"
+                   placeholder="例如 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                   autocomplete="off" spellcheck="false" required>
+            <button type="button" class="btn btn-secondary" id="sha-compute-btn">按文件计算</button>
+          </div>
+        </label>
+        <div class="backup-meta" id="backup-meta" hidden></div>
+        <button type="submit" class="btn btn-primary" id="backup-submit-btn">提交到 /app/backup</button>
+      </form>
+      <div class="backup-result" id="backup-result" hidden>
+        <div class="probe-status-line">
+          <span class="pill" id="backup-ok-pill"></span>
+          <span id="backup-summary"></span>
+        </div>
+        <pre id="backup-detail"></pre>
+      </div>
+    </section>
+
     <section class="card history-card">
       <h2>配置审计记录</h2>
       <div class="table-wrap">

@@ -33,6 +33,19 @@ const els = {
   businessBtn: document.getElementById("business-btn"),
   businessDuringTrial: document.getElementById("business-during-trial"),
   historyBody: document.getElementById("history-body"),
+  backupTargetHint: document.getElementById("backup-target-hint"),
+  quotaFill: document.getElementById("quota-fill"),
+  quotaText: document.getElementById("quota-text"),
+  backupForm: document.getElementById("backup-form"),
+  backupFile: document.getElementById("backup-file"),
+  backupSha: document.getElementById("backup-sha"),
+  shaComputeBtn: document.getElementById("sha-compute-btn"),
+  backupMeta: document.getElementById("backup-meta"),
+  backupSubmitBtn: document.getElementById("backup-submit-btn"),
+  backupResult: document.getElementById("backup-result"),
+  backupOkPill: document.getElementById("backup-ok-pill"),
+  backupSummary: document.getElementById("backup-summary"),
+  backupDetail: document.getElementById("backup-detail"),
   toast: document.getElementById("toast"),
 };
 
@@ -81,6 +94,40 @@ function setBusy(flag) {
 function fmtTime(epochSeconds) {
   if (!epochSeconds) return "—";
   return new Date(epochSeconds * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function formatBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return `${value} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let scaled = value / 1024;
+  let unit = 0;
+  while (scaled >= 1024 && unit < units.length - 1) {
+    scaled /= 1024;
+    unit += 1;
+  }
+  return `${scaled.toFixed(scaled < 10 ? 2 : 1)} ${units[unit]}`;
+}
+
+function renderQuota(quota, maxUpload) {
+  if (!quota) return;
+  const usedRatio = quota.limit_bytes > 0 ? quota.used_bytes / quota.limit_bytes : 0;
+  els.quotaFill.style.width = `${Math.min(100, usedRatio * 100)}%`;
+  els.quotaFill.classList.toggle("quota-warn", usedRatio >= 0.8);
+  els.quotaText.textContent =
+    `已占用 ${formatBytes(quota.used_bytes)} / 总额度 ${formatBytes(quota.limit_bytes)}` +
+    ` · 剩余 ${formatBytes(quota.available_bytes)}` +
+    (maxUpload ? ` · 单包上限 ${formatBytes(maxUpload)}` : "");
+}
+
+async function sha256Hex(buffer) {
+  if (window.crypto && window.crypto.subtle) {
+    const digest = await window.crypto.subtle.digest("SHA-256", buffer);
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  throw new Error("当前浏览器不支持 SubtleCrypto，无法本地计算 SHA-256，请手动填写");
 }
 
 function escapeHtml(text) {
@@ -244,6 +291,10 @@ async function refresh() {
     if (els.presets.childElementCount === 0) {
       renderPresets(payload.presets || []);
     }
+    if (payload.backup) {
+      els.backupTargetHint.textContent = payload.backup.target + "/backup";
+    }
+    renderQuota(payload.staging_quota, payload.backup && payload.backup.max_upload_bytes);
     applyStatus(payload.status);
     if (payload.status.active) startTicker(); else stopTicker();
     if (payload.status.active) {
@@ -368,9 +419,105 @@ els.businessForm.addEventListener("submit", async (event) => {
   }
 });
 
+// ------------------------------------------------------------------ backup
+
+function renderBackupOutcome(ok, summary, detailText) {
+  els.backupResult.hidden = false;
+  els.backupOkPill.className = `pill ${ok ? "pill-ok" : "pill-bad"}`;
+  els.backupOkPill.textContent = ok ? "已受理" : "已拒收";
+  els.backupSummary.textContent = summary;
+  els.backupDetail.textContent = detailText;
+}
+
+function updateBackupMeta() {
+  const file = els.backupFile.files && els.backupFile.files[0];
+  if (!file) {
+    els.backupMeta.hidden = true;
+    els.backupMeta.textContent = "";
+    return;
+  }
+  els.backupMeta.hidden = false;
+  els.backupMeta.textContent = `文件名：${file.name} · 大小：${formatBytes(file.size)}（${file.size} 字节）· 类型：${file.type || "未知"}`;
+}
+
+els.backupFile.addEventListener("change", () => {
+  updateBackupMeta();
+  els.backupResult.hidden = true;
+});
+
+els.shaComputeBtn.addEventListener("click", async () => {
+  const file = els.backupFile.files && els.backupFile.files[0];
+  if (!file) { toast("请先选择文件", "err"); return; }
+  els.shaComputeBtn.disabled = true;
+  els.shaComputeBtn.textContent = "计算中…";
+  try {
+    const buffer = await file.arrayBuffer();
+    els.backupSha.value = await sha256Hex(buffer);
+    toast("已按所选文件计算出 SHA-256，可按需改写后再提交");
+  } catch (error) {
+    toast(error.message, "err");
+  } finally {
+    els.shaComputeBtn.disabled = false;
+    els.shaComputeBtn.textContent = "按文件计算";
+  }
+});
+
+els.backupForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const file = els.backupFile.files && els.backupFile.files[0];
+  const expected = els.backupSha.value.trim().toLowerCase();
+  if (!file) { toast("请选择要备份的文件", "err"); return; }
+  if (!/^[0-9a-f]{64}$/.test(expected)) {
+    toast("预期 SHA-256 必须是 64 位十六进制字符串", "err");
+    return;
+  }
+  els.backupSubmitBtn.disabled = true;
+  els.backupSubmitBtn.textContent = "上传中…";
+  try {
+    // Raw bytes: the browser sets Content-Length itself; do NOT wrap the file
+    // in FormData/multipart, which would change the byte stream and length.
+    const response = await fetch("/app/backup", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Expected-Sha256": expected,
+      },
+      body: file,
+    });
+    let payload = null;
+    try { payload = await response.json(); } catch (_) { /* non-JSON */ }
+    if (!response.ok) {
+      const message = (payload && payload.error) || `备份请求被拒（HTTP ${response.status}）`;
+      renderBackupOutcome(false, message, payload ? JSON.stringify(payload, null, 2) : message);
+      toast(`备份被拒收：${message}`, "err");
+    } else {
+      const receipt = payload.receipt;
+      const upstream = receipt.upstream || {};
+      const ok = upstream.ok === true;
+      const summary =
+        `已转发到 ${receipt.target}/backup · 备份站 HTTP ${upstream.status ?? "—"}` +
+        ` · ${formatBytes(receipt.size_bytes)} · 耗时 ${upstream.latency_ms ?? "?"} ms`;
+      renderBackupOutcome(ok, summary, JSON.stringify(receipt.upstream, null, 2));
+      toast(ok ? "备份站已回执，文件受理成功" : "备份站返回了错误回执，详情见下方", ok ? "ok" : "err");
+    }
+  } catch (error) {
+    renderBackupOutcome(false, error.message, String(error));
+    toast(`备份失败：${error.message}`, "err");
+  } finally {
+    els.backupSubmitBtn.disabled = false;
+    els.backupSubmitBtn.textContent = "提交到 /app/backup";
+    await refresh();
+  }
+});
+
 // Initial load and light polling while a trial is open.
 refresh();
 setInterval(() => {
   if (document.hidden) return;
   if (state.snapshot?.status?.active) refresh();
 }, 2000);
+// Quota can move because of other operators' uploads even with no trial open.
+setInterval(() => {
+  if (document.hidden || state.busy) return;
+  refresh().catch(() => { /* the main refresh surfaces connectivity errors */ });
+}, 5000);

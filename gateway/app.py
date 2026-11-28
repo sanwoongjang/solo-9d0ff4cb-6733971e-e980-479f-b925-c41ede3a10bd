@@ -8,6 +8,7 @@ from typing import Any
 
 from flask import Flask, Response, jsonify, render_template, request
 
+from .backup import BackupError, BackupService
 from .config_store import ConfigStore
 from .forwarding import (
     HOP_BY_HOP_HEADERS,
@@ -16,6 +17,7 @@ from .forwarding import (
     request_upstream,
 )
 from .instance_lock import acquire_instance_lock
+from .staging import StagingQuota
 from .trial import (
     BUSINESS_KEY,
     MANAGEMENT_KEY,
@@ -60,6 +62,17 @@ def _float_env(name: str, default: float) -> float:
         return default
 
 
+def _int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
 def _parse_presets(raw: Any) -> list[dict[str, str]]:
     if isinstance(raw, str):
         try:
@@ -101,6 +114,12 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         DEADLINE_MAX_SECONDS=_float_env("DEADLINE_MAX_SECONDS", 300.0),
         PROBE_TIMEOUT_SECONDS=_float_env("PROBE_TIMEOUT_SECONDS", 10.0),
         FORWARD_TIMEOUT_SECONDS=_float_env("FORWARD_TIMEOUT_SECONDS", 20.0),
+        BACKUP_TARGET=os.environ.get("BACKUP_TARGET", "http://mock-backup:8080"),
+        BACKUP_TIMEOUT_SECONDS=_float_env("BACKUP_TIMEOUT_SECONDS", 30.0),
+        STAGING_QUOTA_BYTES=_int_env("STAGING_QUOTA_BYTES", 16 * 1024 * 1024),
+        BACKUP_MAX_UPLOAD_BYTES=_int_env(
+            "BACKUP_MAX_UPLOAD_BYTES", 16 * 1024 * 1024
+        ),
         JSON_AS_ASCII=False,
         ENFORCE_SINGLE_INSTANCE=True,
     )
@@ -134,9 +153,19 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         probe_timeout_seconds=float(app.config["PROBE_TIMEOUT_SECONDS"]),
     )
     presets = _parse_presets(app.config["PRESET_TARGETS"])
+    backup_target = validate_target_url(app.config["BACKUP_TARGET"])
+    staging_quota = StagingQuota(int(app.config["STAGING_QUOTA_BYTES"]))
+    backup_service = BackupService(
+        backup_target,
+        staging_quota,
+        forward_timeout_seconds=float(app.config["BACKUP_TIMEOUT_SECONDS"]),
+        max_upload_bytes=int(app.config["BACKUP_MAX_UPLOAD_BYTES"]),
+    )
     app.extensions["config_store"] = store
     app.extensions["trial_manager"] = manager
     app.extensions["presets"] = presets
+    app.extensions["staging_quota"] = staging_quota
+    app.extensions["backup_service"] = backup_service
 
     # ------------------------------------------------------------ error shape
 
@@ -151,6 +180,21 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     def _handle_trial_error(error: TrialError):
         return (
             jsonify({"error": error.message, "code": error.code}),
+            error.http_status,
+        )
+
+    @app.errorhandler(BackupError)
+    def _handle_backup_error(error: BackupError):
+        # Rejections always include the current quota so the panel can show
+        # why an upload was turned away and how much room is left.
+        return (
+            jsonify(
+                {
+                    "error": error.message,
+                    "code": error.code,
+                    "quota": staging_quota.snapshot(),
+                }
+            ),
             error.http_status,
         )
 
@@ -172,6 +216,12 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 "status": manager.status(),
                 "config": manager.config_snapshot(),
                 "presets": presets,
+                "backup": {
+                    "target": backup_target,
+                    "timeout_seconds": float(app.config["BACKUP_TIMEOUT_SECONDS"]),
+                    "max_upload_bytes": int(app.config["BACKUP_MAX_UPLOAD_BYTES"]),
+                },
+                "staging_quota": staging_quota.snapshot(),
                 "limits": {
                     "deadline_min_seconds": manager.deadline_min_seconds,
                     "deadline_max_seconds": manager.deadline_max_seconds,
@@ -236,6 +286,14 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         )
 
     # ---------------------------------------------------------- HTTP gateway
+
+    # Dedicated backup ingress: the whole body is buffered and SHA-256
+    # verified before anything is sent upstream, so this must not fall through
+    # to the plain streaming business proxy below.
+    @app.post("/app/backup")
+    def backup_ingress():
+        receipt = backup_service.handle_upload(request)
+        return jsonify({"receipt": receipt, "quota": staging_quota.snapshot()}), 200
 
     def _proxy(target: str, path: str, *, route: str, trial_id: str | None):
         query = request.query_string.decode("latin-1")

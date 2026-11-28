@@ -13,11 +13,16 @@ services:
       DEADLINE_MAX_SECONDS: ${DEADLINE_MAX_SECONDS:-300}
       PROBE_TIMEOUT_SECONDS: ${PROBE_TIMEOUT_SECONDS:-10}
       FORWARD_TIMEOUT_SECONDS: ${FORWARD_TIMEOUT_SECONDS:-20}
+      BACKUP_TARGET: ${BACKUP_TARGET:-http://mock-backup:8080}
+      BACKUP_TIMEOUT_SECONDS: ${BACKUP_TIMEOUT_SECONDS:-30}
+      STAGING_QUOTA_BYTES: ${STAGING_QUOTA_BYTES:-16777216}
+      BACKUP_MAX_UPLOAD_BYTES: ${BACKUP_MAX_UPLOAD_BYTES:-16777216}
     volumes:
       - gateway-data:/data
     depends_on:
       - mock-normal
       - mock-slow
+      - mock-backup
     restart: unless-stopped
     healthcheck:
       test:
@@ -65,5 +70,24 @@ services:
       - "8080"
     restart: unless-stopped
 
+  # Legacy-style backup station: spools uploads to disk on arrival and can
+  # delay its receipt so the gateway's staging quota stays observable.
+  mock-backup:
+    build: .
+    image: mgmt-gateway-trial:local
+    container_name: mock-backup
+    command: ["python", "mocks/app.py"]
+    environment:
+      MOCK_MODE: mock-backup
+      PORT: "8080"
+      MOCK_BACKUP_DELAY_SECONDS: ${MOCK_BACKUP_DELAY_SECONDS:-3}
+      MOCK_BACKUP_STORE: /var/lib/mock-backup
+    expose:
+      - "8080"
+    volumes:
+      - backup-data:/var/lib/mock-backup
+    restart: unless-stopped
+
 volumes:
   gateway-data:
+  backup-data:
